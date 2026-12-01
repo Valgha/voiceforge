@@ -1,0 +1,167 @@
+"""Turn-latency benchmark: sentence-streamed pipeline vs. a naive sequential pipeline.
+
+Components are simulated with latency profiles typical of hosted APIs (configurable below), so
+the comparison isolates the *architecture*. Absolute numbers depend on your providers; the gap
+between the two pipelines is what the design buys.
+
+    uv run python bench/latency.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import statistics
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from voiceforge.agent import Clinic, VoiceAgent
+from voiceforge.fake_llm import ScriptedChatModel
+from voiceforge.session import CallSession
+from voiceforge.speech import ScriptedSTT, ToneTTS
+
+REPLIES = [
+    "Sure, I can help with that. We have openings on Thursday at ten and at two thirty. "
+    "Which one works better for you?",
+    "Got it. I have booked you for Thursday at ten in the morning. You will get a text "
+    "confirmation shortly. Is there anything else I can help with?",
+    "Our clinic is open from nine to five on weekdays. We are closed on weekends, "
+    "but you can leave a message and we will call you back on Monday.",
+    "Of course. A cleaning usually takes about forty five minutes, and the hygienist will "
+    "also check for any cavities while you are here.",
+]
+
+
+@dataclass
+class Profile:
+    stt_s: float = 0.25
+    llm_first_token_s: float = 0.40
+    llm_tokens_per_s: float = 60.0
+    tts_first_byte_s: float = 0.20
+
+
+async def pipelined(profile: Profile, reply: str) -> float:
+    model = ScriptedChatModel(
+        responses=[reply],
+        first_token_s=profile.llm_first_token_s,
+        tokens_per_s=profile.llm_tokens_per_s,
+    )
+    agent = VoiceAgent(model, Clinic())
+
+    async def ignore(_: object) -> None:
+        return None
+
+    session = CallSession(
+        agent,
+        ScriptedSTT(["question"], profile.stt_s),
+        ToneTTS(profile.tts_first_byte_s),
+        ignore,
+        ignore,
+    )
+    session._start_turn(audio=b"x", end_of_speech=time.perf_counter())
+    assert session._turn_task is not None
+    await session._turn_task
+    first_audio = session.turns[0].first_audio_ms
+    assert first_audio is not None
+    return first_audio
+
+
+async def sequential(profile: Profile, reply: str) -> float:
+    """STT, then the *complete* LLM reply, then TTS of the whole reply."""
+    model = ScriptedChatModel(
+        responses=[reply],
+        first_token_s=profile.llm_first_token_s,
+        tokens_per_s=profile.llm_tokens_per_s,
+    )
+    agent = VoiceAgent(model, Clinic())
+    started = time.perf_counter()
+    await ScriptedSTT(["question"], profile.stt_s).transcribe(b"x")
+    text = "".join([d async for d in agent.respond("question")])
+    async for _ in ToneTTS(profile.tts_first_byte_s).stream(text):
+        break
+    return (time.perf_counter() - started) * 1000
+
+
+async def barge_in(profile: Profile) -> float:
+    model = ScriptedChatModel(
+        responses=[REPLIES[0] * 3, "Okay."], tokens_per_s=profile.llm_tokens_per_s
+    )
+    agent = VoiceAgent(model, Clinic())
+    audio: list[bytes] = []
+
+    async def collect(data: bytes) -> None:
+        audio.append(data)
+
+    async def ignore(_: object) -> None:
+        return None
+
+    session = CallSession(
+        agent, ScriptedSTT([]), ToneTTS(chunk_s=0.05, realtime=True), ignore, collect
+    )
+    await session.feed_text("tell me everything")
+    while not audio:  # noqa: ASYNC110 - polling a test sink is fine here
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.3)
+    await session.feed_text("stop")
+    assert session._turn_task is not None
+    await session._turn_task
+    return session.barge_in_ms[0]
+
+
+def pct(values: list[float], p: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(p * len(ordered)))]
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--out", type=Path, default=Path(__file__).with_name("RESULTS.md"))
+    args = parser.parse_args()
+    profile = Profile()
+
+    streamed, naive, interrupts = [], [], []
+    for _ in range(args.rounds):
+        for reply in REPLIES:
+            streamed.append(await pipelined(profile, reply))
+            naive.append(await sequential(profile, reply))
+        interrupts.append(await barge_in(profile))
+
+    rows = [
+        ("Sequential (full LLM reply → full TTS)", naive),
+        ("**VoiceForge (sentence-streamed)**", streamed),
+    ]
+    lines = [
+        "# Turn latency: end of caller speech → first agent audio",
+        "",
+        f"Simulated providers: STT {profile.stt_s * 1000:.0f} ms, LLM first token "
+        f"{profile.llm_first_token_s * 1000:.0f} ms at {profile.llm_tokens_per_s:.0f} tokens/s, "
+        f"TTS first byte {profile.tts_first_byte_s * 1000:.0f} ms. "
+        f"{len(streamed)} turns per pipeline "
+        f"over {len(REPLIES)} replies of 25-30 words. Generated by `bench/latency.py`.",
+        "",
+        "| Pipeline | p50 | p95 | mean |",
+        "|---|---|---|---|",
+    ]
+    for name, values in rows:
+        lines.append(
+            f"| {name} | {pct(values, 0.5):.0f} ms | {pct(values, 0.95):.0f} ms | "
+            f"{statistics.fmean(values):.0f} ms |"
+        )
+    saving = 1 - statistics.fmean(streamed) / statistics.fmean(naive)
+    lines += [
+        "",
+        f"Sentence streaming cuts time-to-first-audio by **{saving:.0%}**: the first sentence is "
+        "spoken while the rest of the reply is still being generated.",
+        "",
+        f"Barge-in: when the caller talks over the agent, playback is cancelled and the client "
+        f"told to flush its buffer in **p50 {pct(interrupts, 0.5):.1f} ms** "
+        f"(max {max(interrupts):.1f} ms) after speech is detected.",
+    ]
+    args.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

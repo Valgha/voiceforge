@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoiceForge</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --text:#e6e8ee; --muted:#8a90a2; --accent:#5b8cff; --ok:#3ecf8e; --warn:#f5a524; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px; display:grid; gap:16px; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  h1 { font-size:20px; margin:0; }
+  .panel { background:var(--panel); border-radius:12px; padding:16px; }
+  button { background:var(--accent); color:white; border:0; border-radius:8px; padding:10px 16px; font-weight:600; cursor:pointer; }
+  button.secondary { background:#2a2f3a; }
+  #log { height: 340px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; }
+  .msg { padding:8px 12px; border-radius:10px; max-width:85%; }
+  .user { background:#24324f; align-self:flex-end; }
+  .agent { background:#1f2a24; align-self:flex-start; }
+  .event { color:var(--muted); font-size:13px; align-self:center; }
+  form { display:flex; gap:8px; } input { flex:1; padding:10px; border-radius:8px; border:1px solid #2a2f3a; background:#0f1115; color:var(--text); }
+  table { width:100%; border-collapse:collapse; font-size:13px; } td, th { padding:4px 6px; text-align:right; border-bottom:1px solid #232733; } th:first-child, td:first-child { text-align:left; }
+  .dot { width:10px; height:10px; border-radius:50%; background:#444; display:inline-block; margin-right:6px; }
+  .dot.live { background:var(--ok); } .dot.speaking { background:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1><span id="dot" class="dot"></span>VoiceForge · Brightsmile Dental receptionist</h1>
+    <div><button id="call">Start call</button> <button id="hang" class="secondary" disabled>Hang up</button></div>
+  </header>
+  <section class="panel"><div id="log"></div></section>
+  <form id="typed"><input id="text" placeholder="…or type a message (e.g. Can I book a cleaning on Thursday?)" autocomplete="off"><button>Send</button></form>
+  <section class="panel">
+    <table><thead><tr><th>Turn</th><th>STT</th><th>First token</th><th>First audio</th><th>Total</th><th>Tools</th></tr></thead><tbody id="metrics"></tbody></table>
+    <p style="color:var(--muted);font-size:13px;margin:8px 0 0">Latencies are measured from the end of your speech. Talk over the agent to interrupt it.</p>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let ws, ctx, micStream, worklet, outRate = 24000, playHead = 0, sources = [], agentBubble = null;
+
+function add(cls, text) { const d = document.createElement("div"); d.className = "msg " + cls; d.textContent = text; $("log").append(d); $("log").scrollTop = 1e9; return d; }
+
+// Downsample mic audio to 16 kHz PCM16 in an AudioWorklet and post 20 ms frames.
+const workletSrc = `
+class Pcm16 extends AudioWorkletProcessor {
+  constructor() { super(); this.ratio = sampleRate / 16000; this.acc = []; this.pos = 0; }
+  process(inputs) {
+    const ch = inputs[0][0]; if (!ch) return true;
+    for (; this.pos < ch.length; this.pos += this.ratio) this.acc.push(ch[Math.floor(this.pos)]);
+    this.pos -= ch.length;
+    while (this.acc.length >= 320) {
+      const f = this.acc.splice(0, 320), out = new Int16Array(320);
+      for (let i = 0; i < 320; i++) out[i] = Math.max(-1, Math.min(1, f[i])) * 32767;
+      this.port.postMessage(out.buffer, [out.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor("pcm16", Pcm16);`;
+
+function play(buf) {
+  const pcm = new Int16Array(buf), f = new Float32Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768;
+  const b = ctx.createBuffer(1, f.length, outRate); b.copyToChannel(f, 0);
+  const s = ctx.createBufferSource(); s.buffer = b; s.connect(ctx.destination);
+  playHead = Math.max(playHead, ctx.currentTime + 0.02); s.start(playHead); playHead += b.duration;
+  sources.push(s); s.onended = () => { sources = sources.filter((x) => x !== s); if (!sources.length) $("dot").className = "dot live"; };
+  $("dot").className = "dot speaking";
+}
+function flush() { sources.forEach((s) => { try { s.stop(); } catch {} }); sources = []; playHead = 0; $("dot").className = "dot live"; }
+
+function onEvent(e) {
+  if (e.type === "ready") outRate = e.output_sample_rate;
+  else if (e.type === "transcript") { add("user", e.text); agentBubble = null; }
+  else if (e.type === "agent_delta") { agentBubble = agentBubble || add("agent", ""); agentBubble.textContent += e.text; }
+  else if (e.type === "tool") add("event", `🔧 ${e.name}(${JSON.stringify(e.args)}) → ${e.result}`);
+  else if (e.type === "interrupt") { flush(); add("event", "⏹ interrupted"); agentBubble = null; }
+  else if (e.type === "transfer") add("event", "📞 transferring to a human: " + e.reason);
+  else if (e.type === "error") add("event", "⚠ " + e.message);
+  else if (e.type === "metrics") {
+    const ms = (v) => (v == null ? "–" : Math.round(v) + " ms");
+    $("metrics").insertAdjacentHTML("beforeend", `<tr><td>${e.turn}${e.interrupted ? " ⏹" : ""}</td><td>${ms(e.stt_ms)}</td><td>${ms(e.first_token_ms)}</td><td>${ms(e.first_audio_ms)}</td><td>${ms(e.total_ms)}</td><td>${e.tools.join(", ")}</td></tr>`);
+    agentBubble = null;
+  }
+}
+
+async function connect() {
+  ctx = ctx || new AudioContext();
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = (m) => (typeof m.data === "string" ? onEvent(JSON.parse(m.data)) : play(m.data));
+  ws.onclose = () => { $("dot").className = "dot"; $("call").disabled = false; $("hang").disabled = true; };
+  await new Promise((r) => (ws.onopen = r));
+  $("dot").className = "dot live";
+}
+
+$("call").onclick = async () => {
+  $("call").disabled = true; $("hang").disabled = false;
+  await connect();
+  micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc], { type: "text/javascript" })));
+  worklet = new AudioWorkletNode(ctx, "pcm16");
+  worklet.port.onmessage = (m) => ws.readyState === 1 && ws.send(m.data);
+  ctx.createMediaStreamSource(micStream).connect(worklet);
+};
+$("hang").onclick = () => { ws?.send(JSON.stringify({ type: "hangup" })); micStream?.getTracks().forEach((t) => t.stop()); flush(); };
+$("typed").onsubmit = async (ev) => {
+  ev.preventDefault(); const text = $("text").value.trim(); if (!text) return;
+  if (!ws || ws.readyState !== 1) await connect();
+  ws.send(JSON.stringify({ type: "text", text })); $("text").value = "";
+};
+</script>
+</body>
+</html>
